@@ -1,0 +1,6 @@
+#!/sbin/sh
+# ColorOS_Sodium 需要 KernelSU 元模块架构。
+# KernelSU 会直接读取模块 zip 的 customize.sh，不依赖本脚本。
+echo "ColorOS_Sodium 需要先安装 KernelSU 元模块，请在 KernelSU 管理器中刷入。"
+echo "本模块不做自挂载，不适用于仅支持 Magisk 的环境。"
+exit 1

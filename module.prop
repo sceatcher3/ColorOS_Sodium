@@ -1,0 +1,7 @@
+id=ColorOS_Sodium
+name=ColorOS_Sodium
+version=1.0.0
+versionCode=10000
+author=ColorOS_Sodium
+description=综合 IMS_VAROS 调度屏蔽与 Scene ExtremeGT 温控解除的 ColorOS 强化模块；全部系统文件改动交由 KernelSU 元模块挂载，无自挂载。
+updateJson=https://raw.githubusercontent.com/sceatcher3/ColorOS_Sodium/main/update.json

@@ -8,6 +8,7 @@
 - 修复 `SODIUM_SOC` 运行期未赋值导致 D1x00（MT6891/MT6893/MT6889）运行期调优不生效的问题。
 - 恢复遗漏的 `payloads/mtk/empty` 文件。
 - 对照 Scene N1 2026.12 Alpha8 APK（ExtremeGT 4.2.4）核对温控、刷新率、充电与 D1x00 配置，确认内容一致；补充支持 `/sys/module/sspm_v3/holders/ged/parameters` 作为 GED 参数回退路径、守护回写 `/sys/kernel/fpsgo/fbt/enable_ceiling`、充电配置匹配 `charging_*txt`。
+- 修复发布包中脚本被转换为 CRLF 换行导致 KernelSU 安装时 `customize.sh` 报语法错误（`unexpected end of file (expecting "done")`）的问题；新增 `.gitattributes` 强制文本文件使用 LF。
 
 ## v1.0.0
 

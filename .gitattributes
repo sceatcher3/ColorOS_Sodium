@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.prop text eol=lf
+*.conf text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.xml text eol=lf
+*.txt text eol=lf
+bin/sqlite3 -text

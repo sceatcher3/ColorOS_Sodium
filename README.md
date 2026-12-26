@@ -4,129 +4,188 @@
 [![KernelSU](https://img.shields.io/badge/KernelSU-v3.x-blue?style=flat-square)](https://kernelsu.org/)
 [![Module format](https://img.shields.io/badge/module-KernelSU%20metamodule-success?style=flat-square)](https://kernelsu.org/zh_CN/guide/metamodule.html)
 
-**下载：** [最新 Release](https://github.com/sceatcher3/ColorOS_Sodium/releases/latest)  
-**在线更新元数据：** [update.json](update.json)  
-**源码与文档：** 本仓库
+**下载：** [最新 Release](https://github.com/sceatcher3/ColorOS_Sodium/releases/latest) · **在线更新元数据：** [`update.json`](update.json) · **更新日志：** [`docs/CHANGELOG.md`](docs/CHANGELOG.md)
 
-`ColorOS_Sodium` 是一个把 **IMS_VAROS**（ColorOS 官方调度屏蔽）与 **Scene ExtremeGT**（ColorOS 锁帧/温控解除）合并并重构的 KernelSU 模块。
+`ColorOS_Sodium` 是一个面向 ColorOS / RealmeUI 的 KernelSU 模块，把 **IMS_VAROS** 的 ColorOS 官方调度屏蔽与平台调优，和 **Scene ExtremeGT** 的锁帧 / 温控解除、热区伪装合并并重构。
 
-它的核心原则只有一条：
-
-> **模块自己不做任何系统文件挂载（没有 mount / bind / overlay 命令）；所有 `system`、`vendor`、`odm`、`my_product`、`my_stock`、`my_heytap` 等覆盖文件都由 KernelSU 的元模块负责挂载。**
-
-运行期对内核节点（sysfs / proc）的写入是直接写值，再由守护进程持续回写；原版 IMS_VAROS 的 `mask_val`（挂载假文件锁值）也已全部移除。
+> **核心原则：模块自身不执行任何挂载（没有 `mount` / bind / overlay 命令）。**
+> `system`、`vendor`、`odm`、`my_product`、`my_stock`、`my_heytap` 等覆盖文件全部由 KernelSU 元模块挂载。
+> 运行期对 sysfs / proc 节点直接写值，由守护进程负责持续回写；旧版的 `mask_val` 挂载锁值做法已移除。
 
 ---
 
-## 1. 元模块要求（必读）
+## 1. 快速开始
 
-`ColorOS_Sodium` 不执行自挂载，因此**必须先安装 KernelSU 元模块**。安装脚本会自动检测元模块，并根据类型生成不同的目录布局：
+### 前置条件
+
+- KernelSU v3.x（或基于 KernelSU 的发行版），并且**已安装可用的元模块**；推荐 **Magic Mount-rs** 或 **Hybrid Mount**。
+- arm64 设备；高通或联发科平台。
+- ColorOS 12～17（含 RealmeUI 及兼容 ColorOS 的 OxygenOS）。
+- **先卸载或禁用旧模块**：`IMS_VAROS`、`IMS`、`extreme_gt`，否则安装器会中止。
+
+### 安装步骤
+
+1. 确认 KernelSU 元模块已安装并启用，且设备已重启。
+2. 禁用 / 卸载上述旧模块。
+3. 在 KernelSU 管理器中刷入最新的 `ColorOS_Sodium_*.zip`。
+4. 重启设备。
+5. 重启后在模块页面运行 `action.sh`（附加程序），查看状态、挂载检查和日志。
+
+### 验证安装
+
+- 安装日志：`/data/adb/ColorOS_Sodium/log/install.log`
+- 运行日志：`/data/adb/ColorOS_Sodium/log/sodium.log`
+- 挂载检查：`/data/adb/ColorOS_Sodium/log/mount_check.log`
+- 覆盖清单：`/data/adb/ColorOS_Sodium/overlay_manifest.txt`
+
+`action.sh` 会输出元模块类型、布局、守护进程状态、挂载检查结果，并支持立即重新应用一次运行时节点。
+
+---
+
+## 2. 工作原理
+
+模块按启动阶段拆分职责：
+
+| 阶段 | 入口 | 职责 |
+| --- | --- | --- |
+| 安装 | `customize.sh` → `lib/install.sh` | 检测元模块与设备平台、生成覆盖文件与 `system.prop`、写入覆盖清单、配置元模块额外分区、备份属性与刷新率配置 |
+| 早期开机 | `post-fs-data.sh` | 按配置清理 `/data/system/orms` 与 `/data/vendor/uah` 目录；不执行挂载 |
+| 挂载后 | `post-mount.sh` | 校验覆盖文件是否已由元模块正确挂载 |
+| 开机后期 | `service.sh` | 等待 `sys.boot_completed=1`，执行首次运行时调优，然后启动守护进程 |
+| 常驻 | `lib/daemon.sh` | 按节奏重新应用会被系统服务改回的节点，热加载用户配置，定期处理 COSA 与刷新率数据文件 |
+| 卸载 | `uninstall.sh` | 停止守护进程、恢复属性与刷新率配置、恢复 COSA 组件、清理状态目录 |
+
+运行期守护节奏默认：开机前 2 分钟每 2 秒检查一次，之后每 30 秒检查一次；值未变化的节点不会写入，也不会派生外部进程。
+
+### 为什么不自挂载
+
+KernelSU v3 之后，模块文件挂载由元模块统一管理。自行 bind mount 会与元模块冲突，也容易被系统服务覆盖，并留下卸载/升级残留。因此本模块：
+
+- 安装期只负责把要覆盖的文件生成到模块目录；
+- 运行期只写 sysfs / proc 节点，并由守护进程回写；
+- 挂载与卸载挂载点完全交给元模块。
+
+### 元模块兼容性
 
 | 元模块 | 支持情况 | 说明 |
 | --- | --- | --- |
-| **Magic Mount-rs** (`KernelSU-Modules-Repo/magic_mount_rs`，或 `Tools-cx-app/meta-magic_mount-rs`) | 完全支持 | 模块文件按 `system/<分区>/...` 生成；安装器会自动把 `my_product`、`my_stock`、`my_heytap` 等额外分区加入 `/data/adb/magic_mount/config.toml` 的 `partitions`。 |
-| **Hybrid Mount** (`Hybrid-Mount/meta-hybrid_mount`) | 完全支持 | 模块文件按顶层分区目录生成；Hybrid Mount 原生扫描 `my_*` 分区，无需修改它的配置。 |
-| **meta-overlayfs**（官方参考实现） | 仅标准分区 | 它只支持 `system`、`vendor`、`product`、`system_ext`、`odm`、`oem`。如果设备还需要覆盖 `my_product`、`my_stock`、`my_heytap` 等专有分区，安装会中止并提示切换元模块。 |
-| 其它元模块（nomount / mountify 等） | 视实现 | 会继续安装并以顶层分区布局生成，但可能无法挂载额外分区；`action.sh` 的挂载检查会显示实际结果。 |
-
-> 为什么不自己挂载：KernelSU v3 之后，模块文件挂载是元模块的职责。自挂载会和元模块的挂载计划冲突，还容易被系统服务卸载/覆盖。本模块把挂载交给元模块后，安装期和运行期的职责更清晰，也避免了旧模块 `post-fs-data.sh` 里复杂的 bind 探测与 `mask_val` 挂载残留。
-
-**请先卸载或禁用以下旧模块**，否则安装器会中止：`IMS_VAROS`、`IMS`、`extreme_gt`。
+| **Magic Mount-rs** | 完全支持 | 覆盖文件按 `system/<分区>/...` 生成；安装器自动把 `my_product`、`my_stock`、`my_heytap` 等额外分区加入 `/data/adb/magic_mount/config.toml` 的 `partitions`。 |
+| **Hybrid Mount** | 完全支持 | 覆盖文件按顶层分区目录生成；Hybrid Mount 原生扫描 `my_*` 分区，无需修改配置。 |
+| **meta-overlayfs** | 仅标准分区 | 只支持 `system`、`vendor`、`product`、`system_ext`、`odm`、`oem`；若需要覆盖 OPPO 专有分区，安装会中止并提示更换元模块。 |
+| 其它（nomount / mountify 等） | 视实现 | 继续安装并按顶层分区布局生成，但可能无法挂载额外分区；可用 `action.sh` 查看实际挂载结果。 |
 
 ---
 
-## 2. 适用环境
+## 3. 功能组成
 
-- ColorOS 12～17（以及 RealmeUI / 对 ColorOS 兼容的 OxygenOS）
-- KernelSU v3.x（含基于 KernelSU 的发行版）并已安装元模块
-- arm64 设备
-- 高通或联发科平台（脚本会自动识别；非 ColorOS 设备可安装但效果有限）
+### 3.1 ColorOS 官方调度屏蔽
 
----
+- ORMS / URCC、OIface、GameOpt、COSA、Horae 相关配置与属性覆盖。
+- ColorOS 调度内核模块关闭项：`sched_assist`、`cpufreq_bouncing`、`cpufreq_effiency`、`oplus-omrg`、`task_info`、`geas`、`qos_arbiter`、`hmbird`、`oplus_slc` 等。
+- `cmd game ext game_adp disable_adp` 等运行期屏蔽。
+- 可按配置单独开关各内核模块项，见 `config/default.conf`。
 
-## 3. 它合并了什么
+### 3.2 温控解除与热区伪装
 
-### 来自 IMS_VAROS 的部分
+- 改写 `sys_thermal_control_config*.xml`、`sys_thermal_config.xml`、`sys_high_temp_protect*.xml`。
+- 改写 `refresh_rate_config.xml`、`thermallevel_to_fps.xml`、`oppo_display_perf_list.xml`、`multimedia_display_perf_list.xml`、`sys_resolution_switch_config.xml`。
+- 改写 `game_thermal_config.xml`、`QEGA_Config.txt`、`devices_config.json`、`charging_*txt`（充电温度阈值默认 +5°C）。
+- 热区 `emul_temp` 伪装（CPU / 外壳 / 电池 / 相机 / WiFi / 主板 / CPU hw trip）与 `/proc/shell-temp`、`GAUGE_UPDATE` 采样率。
+- 联发科 `/vendor/etc/thermal` 配置替换；Dimensity 1100 / 1200（MT6891 / MT6893 / MT6889）旧平台专用文件与运行期调优。
 
-- **ColorOS 官方调度屏蔽**：ORMS/URCC、OIface、GameOpt、COSA、Horae、ColorOS 调度相关内核模块开关（`sched_assist`、`cpufreq_bouncing`、`cpufreq_effiency`、`oplus-omrg`、`task_info`、`geas`、`qos_arbiter`、`hmbird`、`oplus_slc` 等）、`cmd game ext game_adp disable_adp`。
-- **高通**：QLM 温控服务停止、WALT input boost / smart freq、`msm_performance` 限制解除、Kgsl3d0（GPU 频率、电流限制、thermal_pwrlevel、bus/L3 投票等）、UFS cooling device。
-- **联发科**：PowerHAL 配置覆盖与重启、FPSGO/GBE、MAGT、core_ctl、GED（DCS、SmartBoost、InputBoost、FastDVFS、DVFS margin、load mode）、GPT、CPU DVFS 调试节点、`/proc/powerhal_cpu_ctrl`、`mtk_game`、MTK Thermal TTJ、FRS、pelt hint、功耗/低电量节流、touch_boost、mtk_lpm、jank_detection、hps、SBE、task_turbo、mtk_scheduler。
-- **COSA**：清理「应用增强服务」数据库中的 `PackageConfigBean` 调度表，并禁用其调度组件。
-- **配置文件与系统属性**：ORMS、UAH、OIface、QAPE/QGPE/PerformanceBoosts/PowerOpt、MTK PowerHAL 等配置覆盖；`system.prop` 属性。
+### 3.3 平台运行期调优
 
-### 来自 Scene ExtremeGT 的部分
+- **高通**：停止 QLM 温控服务、WALT input boost / smart freq、`msm_performance` 限制解除、Kgsl3d0（GPU 频率、电流限制、thermal_pwrlevel、bus / L3 投票等）、UFS cooling device。
+- **联发科**：PowerHAL 配置覆盖与重启、FPSGO / GBE、MAGT、core_ctl、GED（DCS、SmartBoost、InputBoost、FastDVFS、DVFS margin、load mode）、GPT、CPU DVFS 调试节点、`/proc/powerhal_cpu_ctrl`、`mtk_game`、MTK Thermal TTJ、FRS、pelt hint、功耗 / 低电量节流、touch_boost、mtk_lpm、jank_detection、hps、SBE、task_turbo、mtk_scheduler。
 
-- `sys_thermal_control_config*.xml`、`sys_thermal_config.xml`、`sys_high_temp_protect*.xml` 等温控配置改写
-- `refresh_rate_config.xml`、`thermallevel_to_fps.xml`、`oppo_display_perf_list.xml`、`multimedia_display_perf_list.xml`、`sys_resolution_switch_config.xml`
-- `game_thermal_config.xml`、`QEGA_Config.txt`、`devices_config.json`、`charging_*.txt`（充电温度阈值 +5°C）
-- 热区 `emul_temp` 伪装（CPU/外壳/电池/相机/WiFi/主板）与 `/proc/shell-temp`、`GAUGE_UPDATE` 采样率
-- 联发科 `/vendor/etc/thermal` 配置替换
-- Dimensity 1100/1200（MT6891/MT6893/MT6889）旧平台专用文件与运行期调优
+### 3.4 COSA 清理
 
-### ColorOS_Sodium 自己的增强
+清理「应用增强服务」数据库中的 `PackageConfigBean` 调度表，并禁用其调度组件；可由 `ENABLE_COSA_CLEAN=0` 关闭。
 
-1. **全部覆盖文件由元模块挂载**，不再有任何自挂载逻辑；安装器会根据元模块类型自动选择 `system/` 内嵌布局或顶层分区布局，并自动配置 Magic Mount 的额外分区。
-2. **守护进程持续回写**：`service.sh` 只负责首次应用，`lib/daemon.sh` 会按“开机前 2 分钟每 2 秒、之后每 30 秒”的节奏重新应用会被系统服务改回的节点；支持热加载配置文件。
-3. **不再使用 `mask_val` 挂载**：所有原来通过挂载假文件锁定的节点改为直接写入并循环回写，减少挂载点，避免卸载/升级后的残留。
-4. **安装期暂存校验**：补丁先生成到暂存目录，只有成功生成且写入清单的文件才会进入最终覆盖层，避免留下半成品导致系统配置损坏。
-5. **配置可调**：所有主要开关、温控模式、GPU 参数、守护间隔都在 `config/default.conf` 中，可通过 `/data/adb/ColorOS_Sodium/config.conf` 覆盖并热加载。
-6. **安装/卸载备份**：自动保存原始属性与 `/data/system/refresh_rate_config.xml` 备份；卸载时恢复。
-7. **附加程序 `action.sh`**：显示元模块类型、守护进程状态、挂载检查结果，并可立即重新应用一次运行时节点。
-8. **更完整的设备覆盖**：同时保留高通与联发科的全部运行期调优；联发科 GPU 参数保留 IMS_VAROS 的 OPP 索引配置。
+### 3.5 配置文件与系统属性
+
+覆盖 ORMS、UAH、OIface、QAPE / QGPE / PerformanceBoosts / PowerOpt、MTK PowerHAL 等配置，并通过 `system.prop` 写入安装时属性。
+
+> 功能主要继承自 IMS_VAROS（作者 IMS·E·A）与 Scene ExtremeGT 4.2.4（作者 嘟嘟ski & SCENE），本模块仅做整合、重构与兼容性调整。
 
 ---
 
-## 4. 安装
+## 4. 配置
 
-1. 确认已安装 KernelSU 和元模块，推荐 **Magic Mount-rs** 或 **Hybrid Mount**。
-2. 卸载或禁用 `IMS_VAROS`、`extreme_gt` 等旧模块。
-3. 在 KernelSU 管理器中刷入 `ColorOS_Sodium_v1.0.0.zip`。
-4. 重启设备。
-5. 重启后可在模块目录的附加程序（`action.sh`）中查看状态与挂载检查。
-
-安装日志：`/data/adb/ColorOS_Sodium/log/install.log`  
-运行日志：`/data/adb/ColorOS_Sodium/log/sodium.log`  
-挂载检查：`/data/adb/ColorOS_Sodium/log/mount_check.log`
-
----
-
-## 5. 配置
-
-默认配置位于模块内 `config/default.conf`。要自定义：
+默认配置位于模块内 `config/default.conf`。要自定义，复制为用户配置后编辑：
 
 ```sh
 cp /data/adb/modules/ColorOS_Sodium/config/default.conf /data/adb/ColorOS_Sodium/config.conf
 ```
 
-编辑 `/data/adb/ColorOS_Sodium/config.conf` 后：守护进程会在下一轮轮询自动重新读取；`post-fs-data.sh` 的目录清理和 `service.sh` 的首次应用会在下次开机读取。
+### 生效方式
 
-> **注意**：系统文件覆盖（例如 ORMS/OIface/QAPE/MTK PowerHAL 文件）是在**安装时**按当时的配置生成的。若修改了 `ENABLE_SCHEDULER_BLOCK`、`ENABLE_THERMAL_UNLOCK`、`ENABLE_QUALCOMM_MISC`、`ENABLE_MTK_MISC` 等影响覆盖文件的总开关，需要重新安装模块（或在 KernelSU 中重刷 zip）来重新生成覆盖层并重启。系统 OTA 升级后也建议重刷一次模块，以便按新版本系统配置重新生成补丁。
-
-常用配置：
-
-| 变量 | 说明 |
+| 修改内容 | 生效方式 |
 | --- | --- |
-| `THERMAL_MODE` | `extreme`（默认，接近 ExtremeGT）、`balanced`（更保守）、`custom`、`off` |
+| 运行期节点相关开关（守护、调度节点、GPU 运行参数等） | 守护进程下一轮轮询自动重新读取；也可运行 `action.sh` 立即应用 |
+| 安装期覆盖文件相关总开关（如 `ENABLE_SCHEDULER_BLOCK`、`ENABLE_THERMAL_UNLOCK`、`ENABLE_QUALCOMM_MISC`、`ENABLE_MTK_MISC`） | 覆盖文件在安装时按当时配置生成，修改后需重刷模块 zip 并重启 |
+| `post-fs-data.sh` 目录清理 | 下次开机生效 |
+| 系统 OTA 升级后 | 建议重刷一次模块，以按新系统配置重新生成补丁 |
+
+### 配置分组
+
+| 配置项 | 说明 |
+| --- | --- |
+| `ENABLE_SCHEDULER_BLOCK` | 调度屏蔽总开关，影响覆盖文件与运行期节点 |
+| `ENABLE_THERMAL_UNLOCK` | 温控解除总开关，影响温控 / 刷新率 / 充电覆盖文件与热区伪装 |
+| `ENABLE_KERNEL_TWEAKS` | 关闭各 CPU `core_ctl` 限制 |
+| `ENABLE_QUALCOMM_MISC` / `ENABLE_MTK_MISC` | 高通 / 联发科平台运行期调优与覆盖配置总开关 |
+| `ENABLE_COSA_CLEAN` | 清理 COSA 调度表并禁用其调度组件 |
+| `ENABLE_DATA_PATCH` | 是否修正 `/data/system/refresh_rate_config.xml` |
+| `ENABLE_LEGACY_D1X00` | `auto` / `1` / `0`，是否对 MT6891 / MT6893 / MT6889 应用 D1x00 调优 |
+| `THERMAL_MODE` | `extreme`（默认）、`balanced`、`custom`、`off` |
 | `CPU_ZONE_TEMP` 等 | `custom` 模式下的热区伪装值，单位毫℃ |
+| `CHARGING_TEMP_OFFSET` | 充电温度表安装期抬高量，单位 0.1°C，默认 `50`（+5°C） |
 | `ENABLE_DAEMON` | 是否启用守护进程持续回写 |
-| `DAEMON_INTERVAL` / `DAEMON_BURST_INTERVAL` / `DAEMON_BURST_DURATION` | 守护节奏 |
-| `ENABLE_COSA_CLEAN` | 是否清理 COSA 调度表 |
-| `ENABLE_LEGACY_D1X00` | `auto` / `1` / `0`，是否对 MT6891/6893/6889 应用 D1x00 调优 |
-| `MTK_FPSGO_WIPE` | 是否在开机阶段把 `/sys/kernel/fpsgo` 下所有文件清零（IMS_VAROS 原行为） |
-| `Kgsl3d0_Max_Freq` / `Kgsl3d0_Min_Freq` | 高通 GPU 频率限制（`Max` / `Min` / 数值 / `>数值` / `<数值`） |
-| 联发科 GPU 项 | `GPU`、`Force_LB_Enable`、`LB_New_Margin_*` 等，沿用 IMS_VAROS 的含义 |
+| `DAEMON_INTERVAL` / `DAEMON_BURST_INTERVAL` / `DAEMON_BURST_DURATION` | 守护轮询间隔、开机爆发间隔与持续时间 |
+| `DAEMON_COSA_INTERVAL` / `DAEMON_COSA_BOOT_DELAY` / `DAEMON_DATA_INTERVAL` | COSA 与数据文件周期处理 |
+| `SchedAssist_Disable` 等调度模块开关 | `1` 关闭对应内核功能，`0` 不处理；见 `config/default.conf` 注释 |
+| `Kgsl3d0_Max_Freq` / `Kgsl3d0_Min_Freq` | 高通 GPU 频率限制：`Max` / `Min` / 数值 / `>数值` / `<数值` |
+| 联发科 GPU / GED / GPT 项 | `GPU`、`Force_LB_Enable`、`LB_New_Margin_*`、`GPT_Enable` 等，沿用 IMS_VAROS 含义 |
+| `MTK_FPSGO_WIPE` | 开机阶段是否将 `/sys/kernel/fpsgo` 下文件清零 |
+| `MTK_RESTART_POWERHAL` / `STOP_QLM` / `SODIUM_DEBUG` | 平台服务重启、QLM 停止、调试日志开关 |
+
+完整注释见 [`config/default.conf`](config/default.conf)。
+
+---
+
+## 5. 诊断与故障排查
+
+### 常用检查点
+
+- `action.sh`：查看版本、元模块、温控模式、守护进程状态、挂载检查、最近日志、立即重新应用。
+- 守护进程 PID：`/data/adb/ColorOS_Sodium/daemon.pid`
+- 覆盖清单：`/data/adb/ColorOS_Sodium/overlay_manifest.txt`
+- 挂载状态：`/data/adb/ColorOS_Sodium/mount_status.txt`
+
+### 常见问题
+
+| 现象 | 排查方向 |
+| --- | --- |
+| 安装中止并提示缺少元模块 | 先安装并启用 Magic Mount-rs / Hybrid Mount 等元模块并重启 |
+| 安装中止并提示旧模块冲突 | 卸载或禁用 `IMS_VAROS`、`IMS`、`extreme_gt` 后重试 |
+| `meta-overlayfs` 安装中止 | 设备存在 `my_product` 等 OPPO 专有分区，改用 Magic Mount-rs 或 Hybrid Mount |
+| `action.sh` 显示挂载失败 | 用 `mount_check.log` 查看差异文件，确认元模块分区配置包含对应分区 |
+| 设置一段时间后失效 | 确认 `ENABLE_DAEMON=1`，查看守护进程是否运行及 `sodium.log` |
+| COSA 未清理 | 检查是否 arm64 且 `bin/sqlite3` 可执行；查看 `sodium.log` |
+| 安装脚本报语法错误 | 确认下载的是最新 Release 压缩包，不要从有 CRLF 转换的环境自行打包脚本 |
 
 ---
 
 ## 6. 风险与已知限制
 
-- **解除温控会提高发热与功耗**：`THERMAL_MODE=extreme` 会把多个热区伪装成低温，长期高负载可能造成机身过热、电池衰减或器件寿命缩短。请自行评估设备散热条件；建议先使用 `balanced` 观察。
-- **COSA 清理**会清空「应用增强服务」的调度表并禁用其部分组件，可能导致游戏助手侧边栏、插帧等官方功能异常。可通过 `ENABLE_COSA_CLEAN=0` 关闭；卸载时脚本会恢复组件并清空 COSA 数据以尝试重建。
-- **`meta-overlayfs` 无法挂载 OPPO 专有分区**：如安装中止，请切换到 Magic Mount-rs 或 Hybrid Mount。
-- 运行期直接写入 sysfs/proc 节点依赖内核接口存在且可写。原版 IMS_VAROS 中通过 bind mount 伪造的 `/proc/perfmgr/...` 等特殊 ioctl 重定向被故意去掉（因为本模块不允许自挂载）；对应功能仍有其余节点与守护回写覆盖。
-- `/data/vendor/pwr` 与 `/data/vendor/powerhal` 等数据分区配置不在元模块覆盖范围内；本模块只覆盖系统分区中的同名配置，避免直接篡改 /data 文件。
-- 安装器不会修改或删除其它元模块的配置备份；卸载时 Magic Mount/Hybrid Mount 中自动追加的分区项不会自动移除，可在元模块配置中手动清理。
-- `bin/sqlite3` 为 arm64 二进制（来自 IMS_VAROS 的 NDK 构建）；非 arm64 设备会跳过 COSA 数据库清理。
+- **解除温控会提高发热与功耗**：`THERMAL_MODE=extreme` 会把多个热区伪装为低温，长期高负载可能造成机身过热、电池衰减或器件寿命缩短；建议先用 `balanced` 观察。
+- **COSA 清理**会清空调度表并禁用部分组件，可能导致游戏助手侧边栏、插帧等官方功能异常；可用 `ENABLE_COSA_CLEAN=0` 关闭。
+- **`meta-overlayfs` 无法挂载 OPPO 专有分区**；需要此类分区时必须更换元模块。
+- 运行期直接写入 sysfs / proc 节点依赖内核接口存在且可写；原版通过 bind mount 伪造的 `/proc/perfmgr/...` 等特殊 ioctl 重定向已按要求移除，相关功能由其余节点与守护回写覆盖。
+- `/data/vendor/pwr`、`/data/vendor/powerhal` 等数据分区配置不在元模块覆盖范围内；本模块只覆盖系统分区中的同名配置。
+- 安装器不会修改或删除其它元模块的配置备份；卸载时自动追加到 Magic Mount / Hybrid Mount 的分区项不会自动移除，可在元模块配置中手动清理。
+- `bin/sqlite3` 为 arm64 二进制；非 arm64 设备会跳过 COSA 数据库清理。
 
 ---
 
@@ -134,18 +193,48 @@ cp /data/adb/modules/ColorOS_Sodium/config/default.conf /data/adb/ColorOS_Sodium
 
 在 KernelSU 管理器中卸载模块并重启。`uninstall.sh` 会：
 
-- 停止守护进程
-- 恢复安装前的内存属性值（从 `backup/props.bak`）
-- 恢复 `/data/system/refresh_rate_config.xml`（如有备份）
-- 恢复 COSA 组件并清空调度数据（仅当启用过 COSA 清理）
-- 删除 `/data/adb/ColorOS_Sodium` 状态目录
+- 停止守护进程；
+- 从 `backup/props.bak` 恢复安装前的内存属性值；
+- 恢复 `/data/system/refresh_rate_config.xml`（如有备份）；
+- 当启用过 COSA 清理时，恢复 COSA 组件并清空其数据；
+- 删除 `/data/adb/ColorOS_Sodium` 状态目录。
 
 ---
 
-## 8. 致谢
+## 8. 仓库结构
 
-- **IMS_VAROS**（作者 IMS·E·A）：调度屏蔽、平台运行期调优、COSA 清理与 `sqlite3` 二进制
-- **Scene / ExtremeGT**（作者 嘟嘟ski & SCENE）：温控配置改写、热区伪装、刷新率与充电配置
-- **KernelSU / Magic Mount-rs / Hybrid Mount** 社区
+```text
+ColorOS_Sodium/
+├── customize.sh          # 安装入口（KernelSU 安装器调用）
+├── post-fs-data.sh       # 早期开机清理（不挂载）
+├── post-mount.sh         # 挂载结果校验
+├── service.sh            # 开机后期首次应用并启动守护进程
+├── action.sh             # 附加程序：状态、挂载检查、立即重应用
+├── uninstall.sh          # 卸载恢复
+├── config/default.conf   # 默认配置
+├── lib/
+│   ├── common.sh         # 公共函数、节点写入、配置加载、挂载校验
+│   ├── install.sh        # 安装期元模块检测与覆盖层生成
+│   ├── patchers.sh       # XML / 文本配置改写
+│   ├── scheduler.sh      # ColorOS 调度屏蔽
+│   ├── thermal.sh        # 热区伪装与刷新率数据修正
+│   ├── qualcomm.sh       # 高通运行期调优
+│   ├── mtk.sh            # 联发科运行期调优
+│   ├── cosa.sh           # COSA 清理与恢复
+│   └── daemon.sh         # 守护进程
+├── payloads/             # 覆盖配置模板（ORM / UAH / QCOM / MTK / ColorOS / D1x00）
+├── bin/sqlite3           # arm64 sqlite3（COSA 清理）
+├── docs/CHANGELOG.md     # 更新日志
+├── module.prop
+└── update.json
+```
+
+---
+
+## 9. 致谢
+
+- **IMS_VAROS**（作者 IMS·E·A）：调度屏蔽、平台运行期调优、COSA 清理与 `sqlite3` 二进制。
+- **Scene / ExtremeGT**（作者 嘟嘟ski & SCENE）：温控配置改写、热区伪装、刷新率与充电配置。
+- **KernelSU / Magic Mount-rs / Hybrid Mount** 社区。
 
 本模块只做功能整合与重构，原始模块的版权与许可归原作者所有。
